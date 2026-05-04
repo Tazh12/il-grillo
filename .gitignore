@@ -1,0 +1,5 @@
+.build/
+Il Grillo.app/
+*.xcuserstate
+.DS_Store
+.claude/
