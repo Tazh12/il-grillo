@@ -17,6 +17,14 @@ class AppSettings: ObservableObject {
     @AppStorage("autoEditEnabled") var autoEditEnabled: Bool = true
     @AppStorage("launchAtLogin") var launchAtLogin: Bool = false
 
+    /// `"local"` = WhisperKit on-device; `"groq"` = Groq Cloud ASR.
+    @AppStorage("transcriptionBackend") var transcriptionBackend: String = "local"
+    @AppStorage("groqTranscriptionModel") var groqTranscriptionModel: String = "whisper-large-v3-turbo"
+    @AppStorage("groqPolishModel") var groqPolishModel: String = "llama-3.3-70b-versatile"
+    @AppStorage("groqPolishEnabled") var groqPolishEnabled: Bool = true
+
+    var usesGroqTranscription: Bool { transcriptionBackend == "groq" }
+
     static let modelOptions: [(key: String, name: String, size: String)] = [
         ("whisper-tiny", "Tiny", "~75 MB"),
         ("whisper-small", "Small", "~244 MB"),

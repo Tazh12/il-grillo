@@ -113,7 +113,12 @@ struct GeneralSettingsTab: View {
 // MARK: - Audio Tab
 
 struct AudioSettingsTab: View {
+    @AppStorage("transcriptionBackend") private var transcriptionBackend: String = "local"
     @AppStorage("whisperModel") private var selectedModel: String = "whisper-small"
+    @AppStorage("groqTranscriptionModel") private var groqTranscriptionModel: String = "whisper-large-v3-turbo"
+    @AppStorage("groqPolishModel") private var groqPolishModel: String = "llama-3.3-70b-versatile"
+    @AppStorage("groqPolishEnabled") private var groqPolishEnabled: Bool = true
+
     @Binding var modelDownloadProgress: Float
     @Binding var isDownloadingModel: Bool
     @Binding var downloadedModels: Set<String>
@@ -121,35 +126,109 @@ struct AudioSettingsTab: View {
     @StateObject private var audioCapture = AudioCaptureService.shared
     @State private var availableMics: [(uid: String, name: String)] = []
     @State private var selectedMicUID: String = "default"
+    @State private var groqAPIKeyField: String = ""
+    @State private var keychainRevision = 0
+
+    private var usesGroq: Bool { transcriptionBackend == "groq" }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                GroupBox("Whisper Model") {
+                GroupBox("Transcription") {
                     VStack(alignment: .leading, spacing: 12) {
-                        ForEach(AppSettings.modelOptions, id: \.key) { option in
-                            ModelRow(
-                                option: option,
-                                isSelected: selectedModel == option.key,
-                                isDownloaded: downloadedModels.contains(option.key),
-                                isDownloading: isDownloadingModel && selectedModel == option.key,
-                                progress: modelDownloadProgress,
-                                onSelect: {
-                                    selectModel(option.key)
-                                }
-                            )
+                        Picker("Engine", selection: $transcriptionBackend) {
+                            Text("On-device (WhisperKit)").tag("local")
+                            Text("Groq Cloud").tag("groq")
                         }
+                        .pickerStyle(.radioGroup)
 
-                        if isDownloadingModel {
-                            ProgressView(value: modelDownloadProgress) {
-                                Text("Downloading model... \(Int(modelDownloadProgress * 100))%")
-                                    .font(.caption)
+                        if usesGroq {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    SecureField("Groq API key", text: $groqAPIKeyField)
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Save key") {
+                                        GroqAPIKeyStore.setKey(groqAPIKeyField)
+                                        keychainRevision += 1
+                                    }
+                                    .disabled(groqAPIKeyField.isEmpty)
+                                }
+                                if GroqAPIKeyStore.hasKey() {
+                                    HStack {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.green)
+                                        Text("API key stored in Keychain")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Button("Remove key") {
+                                            GroqAPIKeyStore.deleteKey()
+                                            groqAPIKeyField = ""
+                                            keychainRevision += 1
+                                        }
+                                        .font(.caption)
+                                    }
+                                }
+
+                                TextField("ASR model", text: $groqTranscriptionModel)
+                                    .textFieldStyle(.roundedBorder)
+
+                                TextField("Polish model (chat)", text: $groqPolishModel)
+                                    .textFieldStyle(.roundedBorder)
+
+                                Toggle("AI polish (Llama)", isOn: $groqPolishEnabled)
+
+                                Text(
+                                    "When Groq Cloud is enabled, microphone audio is sent to Groq for transcription."
+                                    + " If polish is on, transcript text is also sent for cleanup."
+                                    + " Offline use requires On-device (WhisperKit)."
+                                )
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                             }
-                            .progressViewStyle(.linear)
-                            .padding(.top, 8)
+
+                            Divider().padding(.vertical, 4)
+
+                            Text(
+                                "\"Auto-edit transcription\" (General tab) applies to WhisperKit,"
+                                + " or to Groq when AI polish is off."
+                            )
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(.vertical, 4)
+                }
+
+                if !usesGroq {
+                    GroupBox("Whisper Model") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(AppSettings.modelOptions, id: \.key) { option in
+                                ModelRow(
+                                    option: option,
+                                    isSelected: selectedModel == option.key,
+                                    isDownloaded: downloadedModels.contains(option.key),
+                                    isDownloading: isDownloadingModel && selectedModel == option.key,
+                                    progress: modelDownloadProgress,
+                                    onSelect: {
+                                        selectModel(option.key)
+                                    }
+                                )
+                            }
+
+                            if isDownloadingModel {
+                                ProgressView(value: modelDownloadProgress) {
+                                    Text("Downloading model... \(Int(modelDownloadProgress * 100))%")
+                                        .font(.caption)
+                                }
+                                .progressViewStyle(.linear)
+                                .padding(.top, 8)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
                 }
 
                 GroupBox("Microphone") {
@@ -194,11 +273,19 @@ struct AudioSettingsTab: View {
             .padding()
         }
         .onAppear {
+            if GroqAPIKeyStore.hasKey() {
+                groqAPIKeyField = GroqAPIKeyStore.getKey() ?? ""
+            }
             loadMicrophones()
             startLevelMeter()
         }
         .onDisappear {
             audioCapture.stopMonitoring()
+        }
+        .onChange(of: transcriptionBackend) { _, newValue in
+            if newValue == "groq", GroqAPIKeyStore.hasKey() {
+                groqAPIKeyField = GroqAPIKeyStore.getKey() ?? ""
+            }
         }
     }
 
@@ -308,20 +395,58 @@ struct TestDictationSection: View {
             restoreMonitoring()
             return
         }
-        Task {
+        Task { @MainActor in
             let speech = SpeechRecognitionService.shared
             let settings = AppSettings.shared
             do {
-                if !speech.modelDownloaded {
-                    testStatus = "Loading model..."
-                    try await speech.loadModel(settings.whisperModel)
+                if settings.usesGroqTranscription {
+                    guard let apiKey = GroqAPIKeyStore.getKey(), !apiKey.isEmpty else {
+                        testStatus = "Add Groq API key in Audio › Transcription"
+                        restoreMonitoring()
+                        return
+                    }
+                    testStatus = "Transcribing (Groq)..."
+                    let wavURL = try WAVExporter.writeTempWAV(from: buffer)
+                    defer { try? FileManager.default.removeItem(at: wavURL) }
+                    var text = try await GroqTranscriptionClient.transcribe(
+                        fileURL: wavURL,
+                        apiKey: apiKey,
+                        model: settings.groqTranscriptionModel,
+                        language: settings.language
+                    )
+                    var polishFailed = false
+                    if settings.groqPolishEnabled {
+                        testStatus = "Polishing..."
+                        do {
+                            text = try await GroqChatClient.polishTranscript(
+                                text,
+                                apiKey: apiKey,
+                                model: settings.groqPolishModel,
+                                language: settings.language
+                            )
+                        } catch {
+                            polishFailed = true
+                        }
+                    } else if settings.autoEditEnabled {
+                        text = AutoEditService.shared.process(
+                            text: text, language: settings.language, wordTimings: [])
+                    }
+                    testStatus = polishFailed ? "Done (polish failed — transcript only)" : "Done"
+                    testResult = text.trimmingCharacters(in: .whitespaces).isEmpty
+                        ? "(no speech detected)"
+                        : text
+                } else {
+                    if !speech.modelDownloaded {
+                        testStatus = "Loading model..."
+                        try await speech.loadModel(settings.whisperModel)
+                    }
+                    let result = try await speech.transcribeWithTimings(
+                        audioBuffer: buffer, language: settings.language)
+                    testStatus = "Done"
+                    testResult = result.text.trimmingCharacters(in: .whitespaces).isEmpty
+                        ? "(no speech detected)"
+                        : result.text
                 }
-                let result = try await speech.transcribeWithTimings(
-                    audioBuffer: buffer, language: settings.language)
-                testStatus = "Done"
-                testResult = result.text.trimmingCharacters(in: .whitespaces).isEmpty
-                    ? "(no speech detected)"
-                    : result.text
             } catch {
                 testStatus = "Error: \(error.localizedDescription)"
             }

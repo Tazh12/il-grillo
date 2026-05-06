@@ -49,7 +49,7 @@ class DictationController {
                 return
             }
 
-            // Pre-flight: skip WhisperKit if recording is near-silence
+            // Pre-flight: skip transcription if recording is near-silence
             let amplitude = averageAmplitude(of: buffer)
             print("🎙 average amplitude: \(amplitude)")
             guard amplitude >= 0.005 else {
@@ -61,34 +61,42 @@ class DictationController {
 
             do {
                 let language = settings.language
-                print("🔤 transcribing \(buffer.frameLength) frames, lang=\(language), modelLoaded=\(speech.modelDownloaded)")
-
-                if !speech.modelDownloaded {
-                    print("⏳ loading model '\(settings.whisperModel)'...")
-                    try await speech.loadModel(settings.whisperModel)
-                    print("✅ model loaded")
-                }
-
-                print("🔤 running WhisperKit...")
-                let result = try await speech.transcribeWithTimings(audioBuffer: buffer, language: language)
-                print("✅ transcription: '\(result.text)'")
+                let rawText = try await transcribeAudio(buffer: buffer, language: language)
+                print("✅ transcription: '\(rawText)'")
 
                 // Whisper outputs [Mumbling], [stuttering], [Music] etc. when it can't decode.
                 // Don't inject these — they mean the model wasn't confident enough.
-                guard !isWhisperHallucination(result.text) else {
+                guard !isWhisperHallucination(rawText) else {
                     print("⏭ hallucination marker detected — skipping injection (try whisper-medium for better accuracy)")
                     overlay.markDone()
                     MenuBarService.shared.updateIcon(state: .idle)
                     return
                 }
 
-                var text = result.text
-                if settings.autoEditEnabled {
+                var text = rawText
+
+                if settings.usesGroqTranscription && settings.groqPolishEnabled {
+                    if let apiKey = GroqAPIKeyStore.getKey(), !apiKey.isEmpty {
+                        do {
+                            text = try await GroqChatClient.polishTranscript(
+                                text,
+                                apiKey: apiKey,
+                                model: settings.groqPolishModel,
+                                language: language
+                            )
+                            print("✅ Groq polish applied")
+                        } catch {
+                            print("⚠️ Groq polish failed — using raw transcription: \(error)")
+                            // Fallback: plain ASR text (no AutoEdit — plan: skip double-processing)
+                        }
+                    }
+                } else if settings.autoEditEnabled {
                     // Pass empty timings — WhisperKit segment durations ≠ inter-word pause gaps,
                     // so timing-based punctuation inserts wrong \n\n breaks. WhisperKit already
                     // outputs punctuation from the model.
                     text = AutoEditService.shared.process(text: text, language: language, wordTimings: [])
                 }
+
                 text = SnippetStore.shared.expandSnippets(in: text)
 
                 print("💉 injecting: '\(text)'")
@@ -101,6 +109,36 @@ class DictationController {
                 MenuBarService.shared.updateIcon(state: .idle)
             }
         }
+    }
+
+    /// Local WhisperKit or Groq Cloud ASR.
+    private func transcribeAudio(buffer: AVAudioPCMBuffer, language: String) async throws -> String {
+        if settings.usesGroqTranscription {
+            guard let apiKey = GroqAPIKeyStore.getKey(), !apiKey.isEmpty else {
+                throw GroqClientError.missingAPIKey
+            }
+            let wavURL = try WAVExporter.writeTempWAV(from: buffer)
+            defer {
+                try? FileManager.default.removeItem(at: wavURL)
+            }
+            print("🔤 Groq transcribe model=\(settings.groqTranscriptionModel), lang=\(language)")
+            return try await GroqTranscriptionClient.transcribe(
+                fileURL: wavURL,
+                apiKey: apiKey,
+                model: settings.groqTranscriptionModel,
+                language: language
+            )
+        }
+
+        print("🔤 WhisperKit lang=\(language), modelLoaded=\(speech.modelDownloaded)")
+        if !speech.modelDownloaded {
+            print("⏳ loading model '\(settings.whisperModel)'...")
+            try await speech.loadModel(settings.whisperModel)
+            print("✅ model loaded")
+        }
+        print("🔤 running WhisperKit...")
+        let result = try await speech.transcribeWithTimings(audioBuffer: buffer, language: language)
+        return result.text
     }
 
     func toggleLanguage() {
@@ -127,6 +165,7 @@ class DictationController {
 
     /// Download (if needed) and load the model into memory at startup.
     func prepareModel() {
+        guard !settings.usesGroqTranscription else { return }
         guard !speech.modelDownloaded else { return }
         Task {
             do {
